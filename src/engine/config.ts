@@ -177,6 +177,21 @@ export interface UatBenchmarkConfig {
       expectedAns: number;
     }>;
   };
+  g9Benchmark15k?: {
+    datasetId: string;
+    replications: number;
+    seed: number;
+    expectedWorkloadHours: number;
+    expectedN0: number;
+    expectedMinSeats: number;
+    slTolerancePt: number;
+    ansTolerancePt: number;
+    rows: Array<{
+      seats: number;
+      expectedSl: number;
+      expectedAns: number;
+    }>;
+  };
 }
 
 export type AgentState =
@@ -750,6 +765,22 @@ export const DEFAULT_CONFIG: AppConfig = {
       paritySeed: 888001,
     },
     g8Benchmark15k: {
+      datasetId: 'month_15k',
+      replications: 400,
+      seed: 888001,
+      expectedWorkloadHours: 1875,
+      expectedN0: 8,
+      expectedMinSeats: 11,
+      slTolerancePt: 0.6,
+      ansTolerancePt: 0.8,
+      rows: [
+        { seats: 9, expectedSl: 71.09, expectedAns: 84.33 },
+        { seats: 10, expectedSl: 76.93, expectedAns: 88.02 },
+        { seats: 11, expectedSl: 82.68, expectedAns: 91.31 },
+        { seats: 12, expectedSl: 86.25, expectedAns: 93.36 },
+      ],
+    },
+    g9Benchmark15k: {
       datasetId: 'month_15k',
       replications: 400,
       seed: 888001,

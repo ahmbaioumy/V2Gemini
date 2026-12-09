@@ -191,6 +191,7 @@ export interface AgentRosterResult {
   minFloorObserved: number;
   audit: AgentRosterAudit;
   agentTiers: Array<{ agentIndex: number; tierLabel: string; ahtMultiplier: number; offWeekdays: number[] }>;
+  effectiveStartIntervals?: string[];
 }
 
 export interface AgentDayKpi {
@@ -1117,7 +1118,7 @@ export function buildAgentRoster(
   const useOffDays = cfg.agentSim.shrinkageMode === 'real_offdays';
   const isAutoEligible = cfg.agentSim.staffingInputType === 'auto_eligible';
   const floorX = cfg.calendar.minCoverageEnabled ? Math.max(0, Math.round(cfg.calendar.minCoverageSeats)) : 0;
-  const eligibleModSet =
+  const userEligibleModSet =
     isAutoEligible && cfg.agentSim.eligibleStartsEnabled
       ? getEligibleStartModMinSet(cfg.agentSim.eligibleStartIntervals, slotMin)
       : null;
@@ -1227,19 +1228,17 @@ export function buildAgentRoster(
         : Math.max(w.openMin, w.closeMin - lenMin);
 
       const candidateStarts = new Set<number>();
-      // Include open time if eligible
-      if (!eligibleModSet || eligibleModSet.has(((w.openMin % 1440) + 1440) % 1440)) {
-        candidateStarts.add(w.openMin);
-      }
+      // Window-aligned start: ALWAYS include open time
+      candidateStarts.add(w.openMin);
 
-      // Include latest feasible start (close - shift length) if eligible
-      if ((canCrossNext || w.closeMin - w.openMin >= lenMin) && (!eligibleModSet || eligibleModSet.has(((latestFeasibleStart % 1440) + 1440) % 1440))) {
+      // Window-aligned start: ALWAYS include latest feasible start (close - shift length)
+      if (canCrossNext || w.closeMin - w.openMin >= lenMin) {
         candidateStarts.add(latestFeasibleStart);
       }
 
       // Step every stepSlots from open time up to latestFeasibleStart
       for (let sMin = w.openMin; sMin <= latestFeasibleStart; sMin += stepMin) {
-        if (!eligibleModSet || eligibleModSet.has(((sMin % 1440) + 1440) % 1440)) {
+        if (!userEligibleModSet || userEligibleModSet.has(((sMin % 1440) + 1440) % 1440)) {
           candidateStarts.add(sMin);
         }
       }
@@ -1280,6 +1279,16 @@ export function buildAgentRoster(
     }
     return { w, openDayNum, dayBaseSec, canCrossNext, spanCloseMin, spanEndWi, winCandidates };
   });
+
+  // Audit's eligibleStartsOnly rule accepts user's eligible list PLUS auto-added window-aligned starts
+  const effectiveEligibleModSet = userEligibleModSet ? new Set<number>(userEligibleModSet) : null;
+  if (effectiveEligibleModSet && isAutoEligible) {
+    for (const wm of winMeta) {
+      for (const cand of wm.winCandidates) {
+        effectiveEligibleModSet.add(((cand.sMin % 1440) + 1440) % 1440);
+      }
+    }
+  }
 
   const assignAgentWindow = (wi: number, a: number) => {
     const { w, openDayNum, dayBaseSec, spanCloseMin, spanEndWi, winCandidates } = winMeta[wi];
@@ -1436,9 +1445,9 @@ export function buildAgentRoster(
       }
     }
 
-    if (eligibleModSet) {
+    if (effectiveEligibleModSet) {
       const modMin = ((bestStartMin % 1440) + 1440) % 1440;
-      if (!eligibleModSet.has(modMin)) {
+      if (!effectiveEligibleModSet.has(modMin)) {
         eligibleStartsOnly = false;
         auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: shift start ${formatMinHHMM(bestStartMin)} not in eligible list.`);
       }
@@ -1648,6 +1657,11 @@ export function buildAgentRoster(
       errors: auditErrors,
     },
     agentTiers,
+    effectiveStartIntervals: effectiveEligibleModSet
+      ? Array.from(effectiveEligibleModSet).sort((a, b) => a - b).map(formatMinHHMM)
+      : (isAutoEligible
+          ? (cfg.agentSim.eligibleStartsEnabled ? cfg.agentSim.eligibleStartIntervals : [])
+          : templates.map((t) => t.startTime)),
   };
 }
 
@@ -2481,13 +2495,12 @@ export function evaluateAgentScenario(
       : Math.max(requiredFloorSeats, maxRosteredPerDay);
 
   const is247 = is247Demand(demand, cfg);
-  const openDaysPerWeek = is247 ? 7 : Math.max(1, cfg.calendar.weekdays.filter((w) => w.open).length);
+  const openDaysPerWeek = cfg.calendar.weekdays.filter((w) => w.open).length;
   const daysOffPerAgent = Math.max(0, Math.min(5, Math.round(cfg.agentSim.weeklyPattern.daysOffPerAgent)));
-  const workDaysPerWeek = Math.max(1, 7 - daysOffPerAgent);
-  const workDaysPerAgent = Math.max(1, Math.min(openDaysPerWeek, workDaysPerWeek));
+  const workDaysPerAgent = Math.max(1, 7 - daysOffPerAgent);
   const daysOffFactor =
-    cfg.agentSim.shrinkageMode === 'flat_pct' && is247 && !options?.zeroBreakParityMode
-      ? 7 / workDaysPerWeek
+    cfg.agentSim.shrinkageMode === 'flat_pct' && !options?.zeroBreakParityMode
+      ? Math.max(1, openDaysPerWeek / (7 - daysOffPerAgent))
       : 1;
 
   const hcBeforeShrinkage =
@@ -2498,12 +2511,14 @@ export function evaluateAgentScenario(
   const requiredHeadcountExact = computeRequiredHeadcountFlat(hcBeforeShrinkage, shrinkage.fraction);
   const requiredHeadcountCeil = Math.ceil(requiredHeadcountExact);
 
+  const formulaFactorStr =
+    (daysOffFactor * 10) % 1 === 0 ? daysOffFactor.toFixed(1) : daysOffFactor.toFixed(2);
   const formulaText =
     cfg.agentSim.shrinkageMode === 'flat_pct'
-      ? is247 && !options?.zeroBreakParityMode
-        ? `HC = ${rosteredAgentsPerDay} agents/day × 7 / (7 - ${daysOffPerAgent}) ÷ (1 - ${(shrinkage.fraction).toFixed(4)}) = ${requiredHeadcountExact.toFixed(2)}`
-        : `HC = ${rosteredAgentsPerDay} agents/day ÷ (1 - ${(shrinkage.fraction).toFixed(4)}) = ${requiredHeadcountExact.toFixed(2)}`
-      : `HC = ${Math.max(roster.agentCount, rosteredAgentsPerDay)} pooled agents (off-days simulated) ÷ (1 - ${(shrinkage.fraction).toFixed(4)}) = ${requiredHeadcountExact.toFixed(2)}`;
+      ? !options?.zeroBreakParityMode && daysOffFactor > 1.0001
+        ? `HC = ${rosteredAgentsPerDay} agents/day × ${formulaFactorStr} ÷ (1 - ${(shrinkage.fraction).toFixed(2)}) = ${requiredHeadcountExact.toFixed(2)}`
+        : `HC = ${rosteredAgentsPerDay} agents/day ÷ (1 - ${(shrinkage.fraction).toFixed(2)}) = ${requiredHeadcountExact.toFixed(2)}`
+      : `HC = ${Math.max(roster.agentCount, rosteredAgentsPerDay)} pooled agents (off-days simulated) ÷ (1 - ${(shrinkage.fraction).toFixed(2)}) = ${requiredHeadcountExact.toFixed(2)}`;
 
   const headcountAssumptions: HeadcountAssumptions = {
     is247,
@@ -2865,11 +2880,20 @@ export function checkAgentReachability(
       const maxStartOffset = canCrossNext
         ? Math.max(0, w.closeMin - w.openMin - slotMin)
         : Math.max(0, w.closeMin - w.openMin - lenMin);
+      const cStarts = new Set<number>();
+      cStarts.add(w.openMin);
+      if (canCrossNext || w.closeMin - w.openMin >= lenMin) {
+        cStarts.add(w.openMin + maxStartOffset);
+      }
       for (let offMin = 0; offMin <= maxStartOffset; offMin += stepSlots * slotMin) {
         const sMin = w.openMin + offMin;
+        if (!eligibleModSet || eligibleModSet.has(((sMin % 1440) + 1440) % 1440)) {
+          cStarts.add(sMin);
+        }
+      }
+      for (const sMin of cStarts) {
         const eMin = sMin + lenMin;
         if (eMin > spanCloseMin) continue;
-        if (eligibleModSet && !eligibleModSet.has(((sMin % 1440) + 1440) % 1440)) continue;
         candCount++;
         markReachable(sMin, eMin);
       }
@@ -3309,9 +3333,71 @@ export function runAgentPoolSearch(
         };
       }
     }
+
+    // 3. Template comparison recommendation if staffingInputType === 'auto_eligible'
+    if (cfg.agentSim.staffingInputType === 'auto_eligible' && cfg.agentSim.shiftTemplates.length > 0) {
+      const tplCfg = cloneConfig(cfg);
+      tplCfg.agentSim.staffingInputType = 'template_search';
+      tplCfg.agentSim.replications = Math.min(12, fullReps);
+      tplCfg.sim.rSearch = Math.min(6, tplCfg.agentSim.replications);
+      const tplRes = runAgentPoolSearch(demand, tplCfg, {
+        includeWhatIf: false,
+        skipReferenceComparisons: true,
+        seedBase,
+        stageLabel: `${stagePrefix}Template Ref`,
+        shouldCancel: options?.shouldCancel,
+      });
+      if (!tplRes.cancelled && !tplRes.infeasibleReason && tplRes.passed) {
+        const isTemplateBetter =
+          tplRes.requiredFloorSeats < finalEval.requiredFloorSeats ||
+          (tplRes.requiredFloorSeats === finalEval.requiredFloorSeats &&
+            tplRes.requiredHeadcountCeil < finalEval.requiredHeadcountCeil);
+        finalEval.templateRecommendation = {
+          isTemplateBetter,
+          templateFloorSeats: tplRes.requiredFloorSeats,
+          templateRosteredAgentsPerDay: tplRes.rosteredAgentsPerDay,
+          templateHeadcountExact: tplRes.requiredHeadcountExact,
+          templateHeadcountCeil: tplRes.requiredHeadcountCeil,
+          autoFloorSeats: finalEval.requiredFloorSeats,
+          autoHeadcountCeil: finalEval.requiredHeadcountCeil,
+          message: isTemplateBetter
+            ? `Shift templates achieve a more compact roster: ${tplRes.requiredFloorSeats} floor seats (${tplRes.requiredHeadcountCeil} HC) vs auto-eligible ${finalEval.requiredFloorSeats} floor seats (${finalEval.requiredHeadcountCeil} HC).`
+            : `Auto-eligible matches or beats shift templates (${finalEval.requiredFloorSeats} floor seats vs ${tplRes.requiredFloorSeats} template floor seats).`,
+        };
+      }
+    }
   }
 
   return finalEval;
+}
+
+export function getEffectiveEligibleStarts(demand: ProcessedDemand | null, cfg: AppConfig): string[] {
+  const isAutoEligible = cfg.agentSim.staffingInputType === 'auto_eligible';
+  if (!isAutoEligible) {
+    return cfg.agentSim.shiftTemplates.map((t) => t.startTime);
+  }
+  const slotMin = cfg.slotMinutes;
+  const userList = cfg.agentSim.eligibleStartsEnabled
+    ? cfg.agentSim.eligibleStartIntervals
+    : Array.from({ length: 1440 / slotMin }, (_, i) => formatMinHHMM(i * slotMin));
+  const autoTpl = cfg.agentSim.autoShiftTemplate || cfg.agentSim.shiftTemplates[0];
+  const set = new Set<string>(userList);
+  if (demand?.windows && autoTpl) {
+    const contToNext = computeContiguous247Flags(demand.windows);
+    for (let wi = 0; wi < demand.windows.length; wi++) {
+      const w = demand.windows[wi];
+      const canCrossNext = contToNext[wi] === 1;
+      const lenMin = Math.min(Math.round(autoTpl.lengthHours * 60), w.slotCount * slotMin);
+      const latestFeasibleStart = canCrossNext
+        ? Math.max(w.openMin, w.closeMin - slotMin)
+        : Math.max(w.openMin, w.closeMin - lenMin);
+      set.add(formatMinHHMM(((w.openMin % 1440) + 1440) % 1440));
+      if (canCrossNext || w.closeMin - w.openMin >= lenMin) {
+        set.add(formatMinHHMM(((latestFeasibleStart % 1440) + 1440) % 1440));
+      }
+    }
+  }
+  return Array.from(set).sort();
 }
 
 export const AGENT_STATE_LIST: AgentState[] = [

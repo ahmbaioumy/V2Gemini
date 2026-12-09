@@ -416,6 +416,60 @@ export function runUatBenchmark(baseCfg: AppConfig): UatBenchmarkReport {
     });
   }
 
+  // G9: 15K Benchmark vs independent Erlang A references on month_15k with greedy roster
+  {
+    const spec15k = cfg.demoDatasets.find((d) => d.id === 'month_15k');
+    const g9Conf = (bm as any).g9Benchmark15k || (bm as any).g8Benchmark15k;
+    if (spec15k && g9Conf) {
+      const cfg15k = cloneConfig(cfg);
+      cfg15k.calendar.weekdays = cfg15k.calendar.weekdays.map((w) => ({
+        ...w,
+        open: spec15k.recommendedCalendar.openWeekdays.includes(w.weekday),
+        openTime: spec15k.recommendedCalendar.openTime,
+        closeTime: spec15k.recommendedCalendar.closeTime,
+      }));
+      cfg15k.targets.sla = { enabled: true, pct: 80, thresholdSec: 20 };
+      cfg15k.targets.asa = { enabled: false, maxSec: 15, includeAbandonedWaits: false };
+      cfg15k.targets.ans = { enabled: false, minPct: 90 };
+      cfg15k.targets.patience = { mode: 'exponential', meanOrCutoffSec: 150 };
+      cfg15k.randomness.arrivalPattern = 'poisson';
+      cfg15k.randomness.ahtDist = 'exponential';
+
+      const csv15k = generateDemoCsv(spec15k, cfg15k);
+      const raw15k = parseRawCsv(csv15k, cfg15k);
+      const dem15k = processDemandData(raw15k, raw15k.detectedMapping, '__ALL__', cfg15k);
+
+      const search15k = runMinimumSeatSearch(dem15k, cfg15k);
+      const wlOk = Math.abs(dem15k.totalWorkloadHours - g9Conf.expectedWorkloadHours) <= 0.1;
+      const n0Ok = search15k.n0 === g9Conf.expectedN0;
+      const minSeatsOk = search15k.acceptedSeats === g9Conf.expectedMinSeats;
+
+      rows.push({
+        gate: 'G9',
+        metric: '15K benchmark workload, N0 and minimum seats',
+        expected: `WL=${g9Conf.expectedWorkloadHours}h, N0=${g9Conf.expectedN0}, MinSeats=${g9Conf.expectedMinSeats}`,
+        tolerance: 'Exact (WL +/- 0.1h)',
+        observed: `WL=${dem15k.totalWorkloadHours.toFixed(1)}h, N0=${search15k.n0}, MinSeats=${search15k.acceptedSeats}`,
+        passed: wlOk && n0Ok && minSeatsOk,
+      });
+
+      for (const r of g9Conf.rows) {
+        const ev = evaluateSeatCount(dem15k, r.seats, cfg15k, g9Conf.replications, g9Conf.seed, 'final');
+        const slDiff = Math.abs(ev.overall.slaPct.mean - r.expectedSl);
+        const ansDiff = Math.abs(ev.overall.ansPct.mean - r.expectedAns);
+        const ok = slDiff <= g9Conf.slTolerancePt && ansDiff <= g9Conf.ansTolerancePt;
+        rows.push({
+          gate: 'G9',
+          metric: `15K Erlang A parity (${r.seats} seats, ${g9Conf.replications} reps)`,
+          expected: `SL=${r.expectedSl.toFixed(2)}%, Ans=${r.expectedAns.toFixed(2)}%`,
+          tolerance: `SL+/-${g9Conf.slTolerancePt}pt, Ans+/-${g9Conf.ansTolerancePt}pt`,
+          observed: `SL=${ev.overall.slaPct.mean.toFixed(2)}% (diff ${slDiff.toFixed(2)}pt), Ans=${ev.overall.ansPct.mean.toFixed(2)}% (diff ${ansDiff.toFixed(2)}pt)`,
+          passed: ok,
+        });
+      }
+    }
+  }
+
   // G7: Exports (UAT table + workbook export valid ZIP, CRC32, XML, matching row counts)
   {
     const uatCols: SheetColumn[] = [

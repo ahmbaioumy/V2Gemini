@@ -13,6 +13,7 @@ import {
   computeEffectiveShrinkageSummary,
   generateEligibleIntervalsCsv,
   generateSampleStaffingCsv,
+  getEffectiveEligibleStarts,
   parseEligibleIntervalsCsv,
   parseStaffingCurveCsv,
 } from '../engine/agentSimulator';
@@ -77,6 +78,10 @@ export const AgentSimView: React.FC<{
     }
     return out;
   }, [cfg.slotMinutes]);
+
+  const effectiveStarts = React.useMemo(() => {
+    return getEffectiveEligibleStarts(demand, cfg);
+  }, [demand, cfg]);
 
   const toggleEligibleInterval = (hhmm: string) => {
     const cur = new Set(ac.eligibleStartIntervals);
@@ -660,6 +665,22 @@ export const AgentSimView: React.FC<{
             );
           })}
         </div>
+
+        {ac.eligibleStartsEnabled && (
+          <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-3.5 py-2 text-xs text-neutral-700 space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="font-semibold text-neutral-900">
+                Effective Permitted Shift Starts ({effectiveStarts.length}):
+              </span>
+              <span className="text-[11px] text-neutral-500">
+                {ac.eligibleStartIntervals.length} selected + window-aligned starts (open time &amp; latest feasible close-aligned)
+              </span>
+            </div>
+            <div className="font-mono text-[11px] text-neutral-800 break-words">
+              {effectiveStarts.join(', ')}
+            </div>
+          </div>
+        )}
 
         {/* Optional CSV Paste Bar */}
         <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1255,6 +1276,39 @@ export const AgentSimView: React.FC<{
             </div>
           )}
 
+          {result.templateRecommendation && (
+            <div className={`rounded-xl border px-5 py-3.5 text-xs flex flex-wrap items-center justify-between gap-3 ${
+              result.templateRecommendation.isTemplateBetter
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : 'border-neutral-200 bg-white text-neutral-800'
+            }`}>
+              <div className="flex-1 space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold">Shift Template Recommendation:</span>
+                  <span className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
+                    result.templateRecommendation.isTemplateBetter
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-emerald-600 text-white'
+                  }`}>
+                    {result.templateRecommendation.isTemplateBetter ? 'TEMPLATES BEAT AUTO' : 'AUTO ROSTER OPTIMAL'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-neutral-600">
+                  {result.templateRecommendation.message}
+                </div>
+              </div>
+              {result.templateRecommendation.isTemplateBetter && (
+                <button
+                  type="button"
+                  onClick={() => patchAgentSim({ staffingInputType: 'template_search' })}
+                  className="rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 shadow-xs hover:bg-amber-100 transition-colors"
+                >
+                  Switch to Shift Templates
+                </button>
+              )}
+            </div>
+          )}
+
           {result.occupancyBreakdown && (
             <div className="rounded-xl border border-neutral-200 bg-white p-5 space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1313,7 +1367,11 @@ export const AgentSimView: React.FC<{
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-neutral-900">Headcount &amp; Shrinkage Assumptions</span>
                 <span className="rounded border border-neutral-300 bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-neutral-700">
-                  {result.headcountAssumptions.is247 ? '24/7 Continuous (Days-Off Cover Active)' : 'Scheduled Window (Non-24/7)'}
+                  {result.headcountAssumptions.daysOffFactor > 1.0001
+                    ? `Days-Off Cover Active (${result.headcountAssumptions.openDaysPerWeek} open days · ×${result.headcountAssumptions.daysOffFactor.toFixed(2)})`
+                    : result.headcountAssumptions.shrinkageMode === 'real_offdays'
+                    ? 'Simulated Off-Days'
+                    : 'Standard 5-day / 1.00×'}
                 </span>
               </div>
               <div className="font-mono text-[11px] text-neutral-900 bg-white border border-neutral-200 rounded px-3 py-2">
@@ -1324,7 +1382,7 @@ export const AgentSimView: React.FC<{
                   Agents/day basis: <strong>max(Floor {result.headcountAssumptions.requiredFloorSeats}, Rostered/day {result.rosteredAgentsPerDay}) = {result.headcountAssumptions.rosteredAgentsPerDay}</strong>
                 </span>
                 <span>
-                  Days-off cover: <strong>{result.headcountAssumptions.is247 && result.headcountAssumptions.shrinkageMode === 'flat_pct' ? `7 / (7 - ${result.headcountAssumptions.daysOffPerAgent}) = ×${result.headcountAssumptions.daysOffFactor.toFixed(2)}` : 'Simulated / 1.00×'}</strong>
+                  Days-off cover: <strong>{result.headcountAssumptions.shrinkageMode === 'flat_pct' ? `${result.headcountAssumptions.openDaysPerWeek} / (7 - ${result.headcountAssumptions.daysOffPerAgent}) = ×${result.headcountAssumptions.daysOffFactor.toFixed(2)}` : 'Simulated (Off-days modeled) / 1.00×'}</strong>
                 </span>
                 <span>
                   Non-simulated flat shrinkage: <strong>{result.headcountAssumptions.nonSimulatedShrinkagePct.toFixed(1)}%</strong> (Leave {result.shrinkage.breakdown.annualLeavePct}% + Sick {result.shrinkage.breakdown.sickPct}% + Training {result.shrinkage.breakdown.trainingPct}% + Coaching {result.shrinkage.breakdown.coachingPct}% + Attrition {result.shrinkage.breakdown.attritionPct}% — breaks, lunch &amp; scheduled aux simulated in DES)

@@ -1494,5 +1494,85 @@ export function runAllSelfTests(baseCfg: AppConfig): SelfTestResult[] {
     });
   }
 
+  // Test 42: Days-off cover factor regression (1.4 for 7 open days, 1.2 for 6, 1.0 for 5)
+  {
+    const factors: number[] = [];
+    const openDaysList: number[] = [];
+    for (const openCount of [7, 6, 5]) {
+      const regCfg = cloneConfig(cfg);
+      regCfg.calendar.weekdays.forEach((w, idx) => {
+        w.open = idx < openCount;
+        w.openTime = '08:00';
+        w.closeTime = '17:00';
+      });
+      regCfg.agentSim.shrinkageMode = 'flat_pct';
+      regCfg.agentSim.weeklyPattern.daysOffPerAgent = 2;
+      const rRows = ['Date,Interval,Vol,AHT'];
+      for (const d of ['01/12/2026', '02/12/2026']) {
+        for (const iv of ['08:00', '08:30', '09:00', '09:30']) {
+          rRows.push(`${d},${iv},10,240`);
+        }
+      }
+      const rRaw = parseRawCsv(rRows.join('\n'), regCfg);
+      const rDem = processDemandData(rRaw, rRaw.detectedMapping, '__ALL__', regCfg);
+      const ev = evaluateAgentScenario(rDem, 5, regCfg, { replications: 1, zeroBreakParityMode: false });
+      factors.push(Number(ev.headcountAssumptions.daysOffFactor.toFixed(2)));
+      openDaysList.push(ev.headcountAssumptions.openDaysPerWeek);
+    }
+    const pass =
+      factors[0] === 1.4 &&
+      factors[1] === 1.2 &&
+      factors[2] === 1.0 &&
+      openDaysList[0] === 7 &&
+      openDaysList[1] === 6 &&
+      openDaysList[2] === 5;
+
+    results.push({
+      id: 42,
+      name: 'Days-off cover factor regression (7 open->1.4, 6 open->1.2, 5 open->1.0)',
+      expected: 'factor=1.4 for 7 open days, 1.2 for 6, 1.0 for 5',
+      observed: `7d=${factors[0]}, 6d=${factors[1]}, 5d=${factors[2]} (openDays=${openDaysList.join(',')})`,
+      passed: pass,
+    });
+  }
+
+  // Test 43: Auto-eligible window-aligned starts regression (month_15k 11:00-20:00 shift accepted by audit)
+  {
+    const spec = cfg.demoDatasets.find((d) => d.id === 'month_15k')!;
+    const mCfg = cloneConfig(cfg);
+    mCfg.calendar.weekdays = mCfg.calendar.weekdays.map((w) => ({
+      ...w,
+      open: spec.recommendedCalendar.openWeekdays.includes(w.weekday),
+      openTime: spec.recommendedCalendar.openTime,
+      closeTime: spec.recommendedCalendar.closeTime,
+    }));
+    mCfg.targets.sla = { enabled: true, pct: 80, thresholdSec: 20 };
+    mCfg.targets.asa = { enabled: false, maxSec: 15, includeAbandonedWaits: false };
+    mCfg.targets.ans = { enabled: false, minPct: 90 };
+    mCfg.targets.patience = { mode: 'exponential', meanOrCutoffSec: 150 };
+    mCfg.agentSim.staffingInputType = 'auto_eligible';
+    mCfg.agentSim.eligibleStartsEnabled = true;
+    mCfg.agentSim.replications = 6;
+    mCfg.sim.rSearch = 5;
+
+    const mCsv = generateDemoCsv(spec, mCfg);
+    const mRaw = parseRawCsv(mCsv, mCfg);
+    const mDem = processDemandData(mRaw, mRaw.detectedMapping, '__ALL__', mCfg);
+    const ev = runAgentPoolSearch(mDem, mCfg, { includeWhatIf: false });
+
+    const auditOk = ev.roster.audit.passed && ev.roster.audit.eligibleStartsOnly;
+    const has11Shift = ev.roster.assignments.some((a) => a.startTimeStr === '11:00');
+    const floorOk = ev.requiredFloorSeats <= 16;
+    const pass = ev.passed && auditOk && has11Shift && floorOk;
+
+    results.push({
+      id: 43,
+      name: 'Auto-eligible window-aligned starts regression (month_15k 11:00 audit & search pass)',
+      expected: 'Audit passes with 11:00 shift accepted, floor seats <= 16, search succeeds',
+      observed: `passed=${ev.passed}, audit=${auditOk}, has11=${has11Shift}, floor=${ev.requiredFloorSeats}`,
+      passed: pass,
+    });
+  }
+
   return results;
 }
